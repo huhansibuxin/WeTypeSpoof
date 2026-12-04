@@ -358,12 +358,12 @@ static BOOL WTForceEnabled(void) {
 - (BOOL)openApplicationWithBundleID:(id)bid {
     WTLog(@"OPENAPP LS %@", bid);
     WTBacktrace("openapp", 10);
-    %orig;
+    return %orig;
 }
 - (BOOL)openApplicationWithBundleID:(id)bid options:(id)opts error:(id *)err {
     WTLog(@"OPENAPP LS+opt %@", bid);
     WTBacktrace("openapp2", 10);
-    %orig;
+    return %orig;
 }
 %end
 
@@ -383,7 +383,7 @@ static BOOL WTForceEnabled(void) {
 %hook UIApplication
 - (BOOL)openURL:(id)url {
     WTLog(@"OPENAPP UI %@", url);
-    %orig;
+    return %orig;
 }
 - (void)openURL:(id)url options:(id)opts completionHandler:(id)handler {
     WTLog(@"OPENAPP UI+opt %@", url);
