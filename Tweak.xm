@@ -127,12 +127,43 @@ static void WTLog(NSString *fmt, ...) {
     WTLogWrite(p2, line);
 }
 
-// 扩展侧免跳转的总闸：返回 NO 就整条 wc-voice 链路禁用。
-// 只观测不改写——先确认机型伪装之后它是否已经为 1。
+// 强制放行开关：AppGroup 下存在 WeTypeSpoof.force 文件时，canUseWcVoice 一律返回 YES。
+// 用文件而不是 plist 键，是因为 tweak 跑在 App 沙盒里读不到 /var/mobile/Library/Preferences；
+// 而 AppGroup 是它本来就有权限的地方。用 Filza 建/删这个文件即可开/关，不用重编。
+static BOOL WTForceEnabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        NSURL *gu = [[NSFileManager defaultManager]
+                     containerURLForSecurityApplicationGroupIdentifier:@"group.com.tencent.wetype"];
+        NSString *p = gu ? [[gu path] stringByAppendingPathComponent:@"WeTypeSpoof.force"] : nil;
+        cached = (p && [[NSFileManager defaultManager] fileExistsAtPath:p]) ? 1 : 0;
+    }
+    return cached == 1;
+}
+
+// 扩展侧免跳转的总闸。五条件里能单独取到的三条全打出来：
+//   canUseWcVoice            总判定
+//   canUseWcVoiceByWormhole  向微信主 App 要 WBAllWeChatAbility 能力表的结果
+//   canUseWcVoiceByConfig    配置下发（KBFeature / 服务端）
+// 只观测不改写；强制放行只在 WeTypeSpoof.force 存在时生效。
 %hook WBRootViewManager
 - (BOOL)canUseWcVoice {
     BOOL r = %orig;
     WTLog(@"canUseWcVoice = %d", (int)r);
+    if (!r && WTForceEnabled()) {
+        WTLog(@"canUseWcVoice force -> YES");
+        return YES;
+    }
+    return r;
+}
+- (BOOL)canUseWcVoiceByWormhole {
+    BOOL r = %orig;
+    WTLog(@"canUseWcVoiceByWormhole = %d", (int)r);
+    return r;
+}
+- (BOOL)canUseWcVoiceByConfig {
+    BOOL r = %orig;
+    WTLog(@"canUseWcVoiceByConfig = %d", (int)r);
     return r;
 }
 %end
