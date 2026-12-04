@@ -1,0 +1,70 @@
+name: Build WeTypeSpoof
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  roothide:
+    name: Build RootHide
+    runs-on: macos-15-intel
+    steps:
+      - name: Setup Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: 'latest-stable'
+
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: brew install dpkg ldid xz
+
+      - name: Install Theos (roothide fork)
+        run: |
+          set -euxo pipefail
+          git clone --recursive --depth=1 --single-branch \
+            https://github.com/roothide/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          echo "$HOME/theos/bin" >> "$GITHUB_PATH"
+
+      - name: Install iOS SDK (iPhoneOS16.5)
+        run: |
+          set -euxo pipefail
+          git clone --depth=1 --filter=blob:none --sparse \
+            https://github.com/theos/sdks.git /tmp/sdks
+          cd /tmp/sdks
+          git sparse-checkout set iPhoneOS16.5.sdk
+          test -d iPhoneOS16.5.sdk
+          cp -R iPhoneOS16.5.sdk "$HOME/theos/sdks/"
+
+      - name: Build roothide package
+        run: |
+          set -euxo pipefail
+          rm -rf packages build
+          make clean
+          ARCHS=arm64e THEOS_PACKAGE_SCHEME=roothide make package FINALPACKAGE=1
+          deb=$(find packages -maxdepth 1 -type f -name '*.deb' | head -n 1)
+          test -n "$deb"
+          mkdir -p build
+          cp "$deb" build/WeTypeSpoof-roothide.deb
+
+      - name: Verify artifact
+        run: |
+          set -euxo pipefail
+          test -s build/WeTypeSpoof-roothide.deb
+          dpkg-deb --info build/WeTypeSpoof-roothide.deb
+          dpkg-deb --contents build/WeTypeSpoof-roothide.deb
+          ls -lh build/WeTypeSpoof-roothide.deb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WeTypeSpoof-roothide
+          path: build/WeTypeSpoof-roothide.deb

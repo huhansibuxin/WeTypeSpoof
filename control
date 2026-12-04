@@ -1,0 +1,14 @@
+Package: com.minis.wetypespoof
+Name: 微信输入法免跳转解锁
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: 让微信输入法在非 15 Pro 机型上放出「语音免跳转」模式
+ 微信输入法 4.0.2 的语音免跳转（键盘内 WebView 录音，不跳出到独立录音界面）
+ 官方只对 iPhone 15 Pro 以上机型开放，判断依据是 sysctlbyname("hw.machine")。
+ 本插件把它统一伪装成 iPhone16,2 (15 Pro Max)，涵盖 sysctlbyname / uname / sysctl
+ 三个入口，使设置页的机型缓存、UI 白名单、键盘扩展的判定三边一致。
+ 只注入 com.tencent.wetype 与 com.tencent.wetype.keyboard，不影响其他 App。
+Maintainer: MoWang
+Author: MoWang
+Section: Tweaks
+Depends: mobilesubstrate
