@@ -226,21 +226,23 @@ static BOOL WTForceEnabled(void) {
 %hook WBVoiceInputPolicy
 + (BOOL)isPluginRecordingSupported {
     BOOL r = %orig;
-    WTLog(@"POLICY.isPluginRecordingSupported = %d", (int)r);
+    static int last = -1;
+    if ((int)r != last) { last = (int)r; WTLog(@"POLICY.isPluginRecordingSupported = %d", (int)r); }
     return r;
 }
 + (NSInteger)effectiveRecordingStandbyMode {
     NSInteger r = %orig;
-    WTLog(@"POLICY.effectiveRecordingStandbyMode = %ld", (long)r);
-    if (r != 2 && WTForceEnabled()) {
-        WTLog(@"POLICY.effectiveRecordingStandbyMode force %ld -> 2", (long)r);
-        return 2;
-    }
+    // 这个方法在按住语音期间会被高频调用（实测 10 秒 491 次），
+    // 只在「值变化」时打，否则日志会被冲掉看不到真正有用的东西。
+    static long last = -1;
+    if ((long)r != last) { last = (long)r; WTLog(@"POLICY.effectiveRecordingStandbyMode = %ld", (long)r); }
+    if (r != 2 && WTForceEnabled()) return 2;
     return r;
 }
 + (BOOL)shouldUsePluginRecording {
     BOOL r = %orig;
-    WTLog(@"POLICY.shouldUsePluginRecording = %d", (int)r);
+    static int last = -1;
+    if ((int)r != last) { last = (int)r; WTLog(@"POLICY.shouldUsePluginRecording = %d", (int)r); }
     return r;
 }
 %end
@@ -275,6 +277,61 @@ static BOOL WTForceEnabled(void) {
 - (void)sendWcVoiceMessageWithAction:(NSInteger)action sessionId:(id)sessionId {
     WTLog(@"WORMHOLE send action=%ld session=%@", (long)action, sessionId);
     WTBacktrace("wormhole-send", 8);
+    %orig;
+}
+%end
+
+// ⭐ 免跳转真正执行的载体：WBPluginWebViewRecorder。
+// 反汇编符号表拿到了它的全部方法，其中这五个能完整回答「WebView 录音到底成没成」：
+//   logStep:details:error:                         WeType 自己的分步日志（loadNotStarted/loadFailed…）
+//   startWithSessionId:inputBeganTimeUs:startConfirmedTimeUs:   录音会话开始
+//   startWebCaptureInView:                         真正启动 Web 采集
+//   deliverPCM:volume:arrivalTime:                 收到 JS 回传的 PCM 帧 ← 只有它才算「录音成功」
+//   failWithMessage: / failWithError:...           失败原因
+%hook WBPluginWebViewRecorder
+- (void)logStep:(id)step details:(id)details error:(id)err {
+    WTLog(@"REC.step %@ | %@ | err=%@", step, details, err);
+    %orig;
+}
+- (void)startWithSessionId:(id)sid inputBeganTimeUs:(id)a startConfirmedTimeUs:(id)b {
+    WTLog(@"REC.start session=%@ began=%@ confirmed=%@", sid, a, b);
+    %orig;
+}
+- (void)startWebCaptureInView:(id)view {
+    WTLog(@"REC.startWebCapture view=%@", view);
+    %orig;
+}
+- (void)deliverPCM:(id)pcm volume:(float)vol arrivalTime:(id)t {
+    // PCM 帧高频到达（每秒数十帧），只记首帧和每 100 帧一次，避免日志爆炸。
+    static int n = 0;
+    n++;
+    if (n <= 3 || n % 100 == 0) {
+        WTLog(@"REC.pcm #%d bytes=%lu vol=%.3f", n, (unsigned long)[pcm length], vol);
+    }
+    %orig;
+}
+- (void)failWithMessage:(id)msg {
+    WTLog(@"REC.FAIL msg=%@", msg);
+    WTBacktrace("rec-fail", 8);
+    %orig;
+}
+- (void)failWithError:(id)err microphoneDurationMs:(id)ms audioContextUse:(id)use {
+    WTLog(@"REC.FAIL err=%@ durMs=%@ ctxUse=%@", err, ms, use);
+    WTBacktrace("rec-fail2", 8);
+    %orig;
+}
+%end
+
+// 「跳去主 App」这个模式的对象。它一旦 transitionToLaunching，就是真的在拉 App 了。
+// 抓它的栈 = 抓到「谁决定跳」。
+%hook WBVoiceInputWeChatMode
+- (void)transitionToLaunching {
+    WTLog(@"JUMP transitionToLaunching");
+    WTBacktrace("jump", 12);
+    %orig;
+}
+- (void)transitionToLaunchSucceeded {
+    WTLog(@"JUMP transitionToLaunchSucceeded");
     %orig;
 }
 %end

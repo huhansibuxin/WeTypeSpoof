@@ -1,6 +1,6 @@
 Package: com.minis.wetypespoof
 Name: 微信输入法免跳转解锁
-Version: 1.1.0
+Version: 1.2.0
 Architecture: iphoneos-arm64
 Description: 让微信输入法在非 15 Pro 机型上放出「语音免跳转」模式
  微信输入法 4.0.2 的语音免跳转（键盘内 WebView 录音，不跳出到独立录音界面）
