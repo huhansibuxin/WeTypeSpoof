@@ -9,14 +9,20 @@
 // 覆盖面：sysctlbyname / uname / sysctl 三个入口统一改，只要有一处漏掉
 // 就会出现「文件是 16,2、sysctl 是 15,3」的不一致，进而被 checkDeviceMachine 判回。
 //
-// 注入范围由 WeTypeSpoof.plist 限定：
-//   com.tencent.wetype          主 App（设置页 UI、机型缓存写入方）
-//   com.tencent.wetype.keyboard 键盘扩展（wc-voice 免跳转判定的实际执行方）
+// 注入范围由 WeTypeSpoof.plist 限定，**必须用 Executables 而不是 Bundles**：
+//   wxkb         主 App（设置页 UI、机型缓存写入方）
+//   wxkb_plugin  键盘扩展（wc-voice 免跳转判定的实际执行方）
+// 踩坑记录（1.0.0）：用 Bundles + "com.tencent.wetype.keyboard" 时，
+// appex 进程里根本看不到本 dylib（实测 libellekit 在、WeTypeSpoof 不在，
+// sysctlbyname("hw.machine") 仍是 iPhone15,3）⇒ UI 出得来但功能不生效。
+// 同项目的 RainbowKeyboard 注入同一扩展用的是 Executables，照抄才生效。
 
 #import <Foundation/Foundation.h>
 #import <sys/sysctl.h>
 #import <sys/utsname.h>
 #import <string.h>
+#import <stdarg.h>
+#import <unistd.h>
 #import <substrate.h>
 
 #define WTS_FAKE_MACHINE "iPhone16,2"
@@ -32,7 +38,10 @@ static int wt_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *
     if (!wt_orig_sysctlbyname) return -1;
     size_t cap = oldlenp ? *oldlenp : 0;
     int r = wt_orig_sysctlbyname(name, oldp, oldlenp, newp, newlen);
-    if (r == 0 && name && oldp && oldlenp && strcmp(name, "hw.machine") == 0) {
+    // hw.machine 与 hw.product 是微信输入法两条会读机型的路径，必须一起改；
+    // 只改 hw.machine 会出现「一处是 16,2、一处是 15,3」的不一致。
+    if (r == 0 && name && oldp && oldlenp &&
+        (strcmp(name, "hw.machine") == 0 || strcmp(name, "hw.product") == 0)) {
         const char *fake = WTS_FAKE_MACHINE;
         size_t need = strlen(fake) + 1;
         // 调用方可能只问长度（oldp == NULL），这种情况交给原函数
@@ -71,10 +80,60 @@ static int wt_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, void
     return r;
 }
 
+// MARK: - 进程内日志
+// 注入进程（主 App / 键盘扩展 appex）的日志必须落在它自己能写的地方。
+// 这里落 WeType 的 AppGroup 根（扩展有该 group 的 entitlements），
+// 路径用「找哪个 AppGroup 目录里有 WBUin」动态定位，避免写死容器 UUID
+// （App 更新后 UUID 会变）。只在 ctor 与命中 hook 时各写一行，无轮询。
+static void WTLog(NSString *fmt, ...) {
+    static NSString *path = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *base = @"/var/mobile/Containers/Shared/AppGroup";
+        NSFileManager *fm = [NSFileManager defaultManager];
+        for (NSString *d in [fm contentsOfDirectoryAtPath:base error:NULL]) {
+            NSString *p = [base stringByAppendingPathComponent:d];
+            if ([fm fileExistsAtPath:[p stringByAppendingPathComponent:@"WBUin"]]) {
+                path = [p stringByAppendingPathComponent:@"WeTypeSpoof.log"];
+                break;
+            }
+        }
+    });
+    if (!path) return;
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    NSString *line = [NSString stringWithFormat:@"[%@ pid=%d %@] %@\n",
+                      NSProcessInfo.processInfo.processName, getpid(),
+                      [NSDate date], msg];
+    FILE *f = fopen(path.fileSystemRepresentation, "a");
+    if (f) { fputs(line.UTF8String, f); fclose(f); }
+}
+
+// 扩展侧免跳转的总闸：返回 NO 就整条 wc-voice 链路禁用。
+// 只观测不改写——先确认机型伪装之后它是否已经为 1。
+%hook WBRootViewManager
+- (BOOL)canUseWcVoice {
+    BOOL r = %orig;
+    WTLog(@"canUseWcVoice = %d", (int)r);
+    return r;
+}
+%end
+
 %ctor {
     @autoreleasepool {
         MSHookFunction((void *)sysctlbyname, (void *)wt_sysctlbyname, (void **)&wt_orig_sysctlbyname);
         MSHookFunction((void *)uname,       (void *)wt_uname,       (void **)&wt_orig_uname);
         MSHookFunction((void *)sysctl,      (void *)wt_sysctl,      (void **)&wt_orig_sysctl);
+        %init;
+
+        // 同时打「对外值」与「真实值」：对外值是走我们自己 hook 的结果，
+        // 真实值走原函数，两者对比就能证明伪装在这条进程里到底生没生效。
+        char fake[64] = {0}, real[64] = {0};
+        size_t n1 = sizeof(fake), n2 = sizeof(real);
+        sysctlbyname("hw.machine", fake, &n1, NULL, 0);
+        if (wt_orig_sysctlbyname) wt_orig_sysctlbyname("hw.machine", real, &n2, NULL, 0);
+        WTLog(@"ctor ready, hw.machine fake=%s real=%s", fake, real);
     }
 }

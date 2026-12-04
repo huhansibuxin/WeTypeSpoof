@@ -1,8 +1,8 @@
 {
     Filter = {
-        Bundles = (
-            "com.tencent.wetype",
-            "com.tencent.wetype.keyboard"
+        Executables = (
+            "wxkb",
+            "wxkb_plugin"
         );
     };
 }
