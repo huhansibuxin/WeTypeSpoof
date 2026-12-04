@@ -81,25 +81,41 @@ static int wt_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, void
 }
 
 // MARK: - 进程内日志
-// 落盘位置优先级：
-//   1) 微信输入法 AppGroup 容器 group.com.tencent.wetype（主 App 与键盘扩展都有该权限）
-//   2) 拿不到 group 时退回进程自己的 Library
-// 踩坑：不能去「枚举 /var/mobile/Containers/Shared/AppGroup 再找含 WBUin 的目录」——
-// 沙盒进程没有枚举父目录的权限，contentsOfDirectoryAtPath 直接返回 nil，日志会静默丢失。
-// 必须用 containerURLForSecurityApplicationGroupIdentifier: 走正规 API。
+// 同时往两个地方写，任一成功即可（沙盒权限因进程类型而异，不能只赌一个）：
+//   1) 进程自己的沙盒 Documents/WeTypeSpoof.log  —— 主 App 就是微信输入法的主沙盒
+//   2) AppGroup 容器 group.com.tencent.wetype    —— 主 App 与键盘扩展都有该权限
+// 踩坑记录：
+//   - 1.0.0/1.0.1 用「枚举 /var/mobile/Containers/Shared/AppGroup 找含 WBUin 的目录」，
+//     沙盒进程没有枚举父目录的权限，contentsOfDirectoryAtPath 返回 nil ⇒ 日志静默丢失。
+//   - 所以这里一律用「进程自己已知的路径」，绝不做父目录枚举。
+static void WTLogWrite(NSString *path, NSString *line) {
+    if (!path) return;
+    FILE *f = fopen(path.fileSystemRepresentation, "a");
+    if (f) {
+        fputs(line.UTF8String, f);
+        fclose(f);
+    }
+}
+
 static void WTLog(NSString *fmt, ...) {
-    static NSString *path = nil;
+    static NSString *p1 = nil;   // 自身沙盒 Documents
+    static NSString *p2 = nil;   // AppGroup
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSFileManager *fm = [NSFileManager defaultManager];
-        NSURL *gu = [fm containerURLForSecurityApplicationGroupIdentifier:@"group.com.tencent.wetype"];
-        if (gu) path = [[gu path] stringByAppendingPathComponent:@"WeTypeSpoof.log"];
-        if (!path) {
-            NSString *lib = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES) firstObject];
-            if (lib) path = [lib stringByAppendingPathComponent:@"WeTypeSpoof.log"];
+        NSString *home = NSHomeDirectory();
+        if (home.length) {
+            NSString *docs = [home stringByAppendingPathComponent:@"Documents"];
+            [[NSFileManager defaultManager] createDirectoryAtPath:docs
+                                      withIntermediateDirectories:YES
+                                                       attributes:nil
+                                                            error:NULL];
+            p1 = [docs stringByAppendingPathComponent:@"WeTypeSpoof.log"];
         }
+        NSURL *gu = [[NSFileManager defaultManager]
+                     containerURLForSecurityApplicationGroupIdentifier:@"group.com.tencent.wetype"];
+        if (gu) p2 = [[gu path] stringByAppendingPathComponent:@"WeTypeSpoof.log"];
     });
-    if (!path) return;
+
     va_list ap;
     va_start(ap, fmt);
     NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
@@ -107,8 +123,8 @@ static void WTLog(NSString *fmt, ...) {
     NSString *line = [NSString stringWithFormat:@"[%@ pid=%d %@] %@\n",
                       NSProcessInfo.processInfo.processName, getpid(),
                       [NSDate date], msg];
-    FILE *f = fopen(path.fileSystemRepresentation, "a");
-    if (f) { fputs(line.UTF8String, f); fclose(f); }
+    WTLogWrite(p1, line);
+    WTLogWrite(p2, line);
 }
 
 // 扩展侧免跳转的总闸：返回 NO 就整条 wc-voice 链路禁用。
