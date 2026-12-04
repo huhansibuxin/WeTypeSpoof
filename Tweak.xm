@@ -81,22 +81,22 @@ static int wt_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, void
 }
 
 // MARK: - 进程内日志
-// 注入进程（主 App / 键盘扩展 appex）的日志必须落在它自己能写的地方。
-// 这里落 WeType 的 AppGroup 根（扩展有该 group 的 entitlements），
-// 路径用「找哪个 AppGroup 目录里有 WBUin」动态定位，避免写死容器 UUID
-// （App 更新后 UUID 会变）。只在 ctor 与命中 hook 时各写一行，无轮询。
+// 落盘位置优先级：
+//   1) 微信输入法 AppGroup 容器 group.com.tencent.wetype（主 App 与键盘扩展都有该权限）
+//   2) 拿不到 group 时退回进程自己的 Library
+// 踩坑：不能去「枚举 /var/mobile/Containers/Shared/AppGroup 再找含 WBUin 的目录」——
+// 沙盒进程没有枚举父目录的权限，contentsOfDirectoryAtPath 直接返回 nil，日志会静默丢失。
+// 必须用 containerURLForSecurityApplicationGroupIdentifier: 走正规 API。
 static void WTLog(NSString *fmt, ...) {
     static NSString *path = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSString *base = @"/var/mobile/Containers/Shared/AppGroup";
         NSFileManager *fm = [NSFileManager defaultManager];
-        for (NSString *d in [fm contentsOfDirectoryAtPath:base error:NULL]) {
-            NSString *p = [base stringByAppendingPathComponent:d];
-            if ([fm fileExistsAtPath:[p stringByAppendingPathComponent:@"WBUin"]]) {
-                path = [p stringByAppendingPathComponent:@"WeTypeSpoof.log"];
-                break;
-            }
+        NSURL *gu = [fm containerURLForSecurityApplicationGroupIdentifier:@"group.com.tencent.wetype"];
+        if (gu) path = [[gu path] stringByAppendingPathComponent:@"WeTypeSpoof.log"];
+        if (!path) {
+            NSString *lib = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES) firstObject];
+            if (lib) path = [lib stringByAppendingPathComponent:@"WeTypeSpoof.log"];
         }
     });
     if (!path) return;
