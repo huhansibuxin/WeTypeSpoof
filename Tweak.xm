@@ -197,6 +197,63 @@ static BOOL WTForceEnabled(void) {
 }
 %end
 
+// ⭐ 真正的决策层 WBVoiceInputPolicy（全是**类方法**，在元类方法表里）。
+// 反汇编 1.0.4 之后得到的完整判定链（appex 内，偏移以 wxkb_plugin 计）：
+//
+//   +[WBVoiceInputPolicy effectiveRecordingStandbyMode]      @0x6390
+//       mode = [settings recordingStandbyMode]  // 无值则 defaultRecordingStandbyMode
+//       if (mode == 1)  mode = [self ...PiP...];        // 1 不合法，回落
+//       else if (mode == 2) {
+//           if (![self isPluginRecordingSupported]) mode = 回落;   // ← 关键！
+//       }
+//       return mode;
+//
+//   +[WBVoiceInputPolicy isPluginRecordingSupported]         @0x6018
+//       s = [[self deviceMachine] UTF8String];
+//       if (sscanf(s, "iPhone%d,%d", &maj, &min) == 2) return maj > 15;   // 必须 ≥16
+//       否则走 iPad 白名单
+//
+//   +[WBVoiceInputPolicy shouldUsePluginRecording]           @0x6480
+//       return [self effectiveRecordingStandbyMode] == 2;
+//
+//   -[WBRootViewManager launchVoiceInputRecorderWithContext:]
+//       ... if (![policy shouldUsePluginRecording]) -> 走另一条（拉 App）
+//           else -> _launchVoiceInputRecorderWithResolvedContext:
+//
+// 也就是说：只要 effectiveRecordingStandbyMode 能稳定返回 2，
+// shouldUsePluginRecording 就是 1，后面才会走键盘内 WebView 录音。
+// 所以 force 模式直接把它钉在 2，并把四个值全部打日志。
+%hook WBVoiceInputPolicy
++ (BOOL)isPluginRecordingSupported {
+    BOOL r = %orig;
+    WTLog(@"POLICY.isPluginRecordingSupported = %d", (int)r);
+    return r;
+}
++ (NSInteger)effectiveRecordingStandbyMode {
+    NSInteger r = %orig;
+    WTLog(@"POLICY.effectiveRecordingStandbyMode = %ld", (long)r);
+    if (r != 2 && WTForceEnabled()) {
+        WTLog(@"POLICY.effectiveRecordingStandbyMode force %ld -> 2", (long)r);
+        return 2;
+    }
+    return r;
+}
++ (BOOL)shouldUsePluginRecording {
+    BOOL r = %orig;
+    WTLog(@"POLICY.shouldUsePluginRecording = %d", (int)r);
+    return r;
+}
+%end
+
+// 证明键盘内 WebView 录音是否真的起来了。录音页是 loadHTMLString 内嵌的，
+// 只要这行日志出现，就说明走的确实是插件（免跳转）路径而不是拉 App。
+%hook WBPluginRecordingWebView
+- (void)loadHTMLString:(NSString *)html baseURL:(NSURL *)url {
+    WTLog(@"WEBVIEW loadHTMLString htmlLen=%lu", (unsigned long)html.length);
+    %orig;
+}
+%end
+
 // canUseWcVoiceByConfig 在 WBVoiceInputService 上（不在 WBRootViewManager），
 // 之前挂错类导致一条日志都没有。
 %hook WBVoiceInputService
