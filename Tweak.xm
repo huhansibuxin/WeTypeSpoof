@@ -350,30 +350,78 @@ static BOOL WTForceEnabled(void) {
 %end
 
 // ⭐ 抓「谁把主 App 拉到前台」。
-// 日志已经证明键盘内 WebView 录音是成功的（audioTrackReady + PCM 帧），
-// 但每次按语音主 App 都会以新 pid 启动（05:40:58 pid=14636、05:41:02 pid=14641）
-// ⇒ 说明除了录音，还有一条「拉起宿主 App」的路径在跑，界面因此被切走。
-// 下面四个是 appex 里拉起宿主 App 的全部常见入口，命中哪个就掐哪个。
+// 1.3.1 日志实证（pid=14723，05:48:19/20/22 三次）：
+//   OPENAPP LS com.tencent.wetype 的栈 = WBFunctionToolBar → WBToolBarAuxiliary
+//     → WBVoiceInputService → WBRootViewManager(_launchVoiceInputRecorderWithResolvedContext:)
+//   也就是**拉起动作就在 resolved launch 方法内部**，与键盘内 WebView 录音是并联的两条路：
+//   录音照样成（audioTrackReady + 6 帧 PCM + audioDrain complete），同时另开一条去 openApp。
+//   跟 RainbowKeyboard 无关（那两帧是 backtrace_symbols 的符号归属误标）。
+// 所以 1.3.2 起不再只观测，直接对宿主 bundle 做硬拦：
+//   - 默认拦（= 完全不调原函数，返回 YES 假装成功）
+//   - 在 AppGroup 放一个 WeTypeSpoof.allowopen 文件即可恢复原行为，方便 A/B 对照
+//   - 拦的时候打一次栈，确认是哪条支路在拉
+static BOOL WTIsWeTypeBundle(id obj) {
+    if (!obj) return NO;
+    NSString *s = nil;
+    if ([obj isKindOfClass:[NSString class]]) s = (NSString *)obj;
+    else if ([obj isKindOfClass:[NSURL class]]) s = [(NSURL *)obj absoluteString];
+    else s = [obj description];
+    if (![s isKindOfClass:[NSString class]]) return NO;
+    return [s rangeOfString:@"com.tencent.wetype"].location != NSNotFound;
+}
+
+// 默认拦；allowopen 文件存在则放行（对照实验用）
+static BOOL WTBlockOpenEnabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        NSURL *gu = [[NSFileManager defaultManager]
+                     containerURLForSecurityApplicationGroupIdentifier:@"group.com.tencent.wetype"];
+        NSString *allow = gu ? [[gu path] stringByAppendingPathComponent:@"WeTypeSpoof.allowopen"] : nil;
+        BOOL allowed = (allow && [[NSFileManager defaultManager] fileExistsAtPath:allow]);
+        cached = allowed ? 0 : 1;
+        WTLog(@"BLOCKOPEN enabled=%d", cached);
+    }
+    return cached == 1;
+}
+
 %hook LSApplicationWorkspace
 - (BOOL)openApplicationWithBundleID:(id)bid {
+    if (WTIsWeTypeBundle(bid) && WTBlockOpenEnabled()) {
+        static int n = 0; n++;
+        if (n <= 20) { WTLog(@"OPENAPP BLOCKED LS #%d %@", n, bid); WTBacktrace("blocked", 6); }
+        return YES;
+    }
     WTLog(@"OPENAPP LS %@", bid);
-    WTBacktrace("openapp", 10);
+    if (WTIsWeTypeBundle(bid)) WTBacktrace("openapp", 10);
     return %orig;
 }
 - (BOOL)openApplicationWithBundleID:(id)bid options:(id)opts error:(id *)err {
+    if (WTIsWeTypeBundle(bid) && WTBlockOpenEnabled()) {
+        static int n = 0; n++;
+        if (n <= 20) { WTLog(@"OPENAPP BLOCKED LS+opt #%d %@", n, bid); WTBacktrace("blocked2", 6); }
+        return YES;
+    }
     WTLog(@"OPENAPP LS+opt %@", bid);
-    WTBacktrace("openapp2", 10);
     return %orig;
 }
 %end
 
 %hook FBSSystemService
 - (void)openApplication:(id)bid options:(id)opts withResult:(id)block {
+    if (WTIsWeTypeBundle(bid) && WTBlockOpenEnabled()) {
+        WTLog(@"OPENAPP BLOCKED FBS %@", bid);
+        WTBacktrace("blocked3", 6);
+        return;
+    }
     WTLog(@"OPENAPP FBS %@", bid);
     WTBacktrace("openapp3", 10);
     %orig;
 }
 - (void)openURL:(id)url withOptions:(id)opts withResult:(id)block {
+    if (WTIsWeTypeBundle(url) && WTBlockOpenEnabled()) {
+        WTLog(@"OPENAPP BLOCKED FBS-URL %@", url);
+        return;
+    }
     WTLog(@"OPENAPP FBS-URL %@", url);
     WTBacktrace("openapp4", 10);
     %orig;
@@ -382,10 +430,18 @@ static BOOL WTForceEnabled(void) {
 
 %hook UIApplication
 - (BOOL)openURL:(id)url {
+    if (WTIsWeTypeBundle(url) && WTBlockOpenEnabled()) {
+        WTLog(@"OPENAPP BLOCKED UI %@", url);
+        return YES;
+    }
     WTLog(@"OPENAPP UI %@", url);
     return %orig;
 }
 - (void)openURL:(id)url options:(id)opts completionHandler:(id)handler {
+    if (WTIsWeTypeBundle(url) && WTBlockOpenEnabled()) {
+        WTLog(@"OPENAPP BLOCKED UI+opt %@", url);
+        return;
+    }
     WTLog(@"OPENAPP UI+opt %@", url);
     WTBacktrace("openapp5", 8);
     %orig;
