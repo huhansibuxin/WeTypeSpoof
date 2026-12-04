@@ -24,6 +24,7 @@
 #import <stdarg.h>
 #import <unistd.h>
 #import <execinfo.h>
+#import <objc/message.h>
 #import <substrate.h>
 
 #define WTS_FAKE_MACHINE "iPhone16,2"
@@ -151,45 +152,36 @@ static void WTBacktrace(const char *tag, int maxFrames) {
 }
 
 
-// 用文件而不是 plist 键，是因为 tweak 跑在 App 沙盒里读不到 /var/mobile/Library/Preferences；
-// 而 AppGroup 是它本来就有权限的地方。用 Filza 建/删这个文件即可开/关，不用重编。
-static BOOL WTForceEnabled(void) {
+// 1.3.3：force 文件已废弃 —— 免跳转由设置页里的模式决定，不再需要外部开关顶着。
+// 现在只保留一个「放行」核对文件：AppGroup 下存在 WeTypeSpoof.allowopen 时，
+// 即使当前是免跳转模式也允许拉起主 App（用来做 A/B 对照）。
+static BOOL WTAllowOpenFile(void) {
     static int cached = -1;
     if (cached < 0) {
         NSURL *gu = [[NSFileManager defaultManager]
                      containerURLForSecurityApplicationGroupIdentifier:@"group.com.tencent.wetype"];
-        NSString *p = gu ? [[gu path] stringByAppendingPathComponent:@"WeTypeSpoof.force"] : nil;
+        NSString *p = gu ? [[gu path] stringByAppendingPathComponent:@"WeTypeSpoof.allowopen"] : nil;
         cached = (p && [[NSFileManager defaultManager] fileExistsAtPath:p]) ? 1 : 0;
     }
     return cached == 1;
 }
 
-// 扩展侧免跳转的总闸。五条件里能单独取到的三条全打出来：
-//   canUseWcVoice            总判定
-//   canUseWcVoiceByWormhole  向微信主 App 要 WBAllWeChatAbility 能力表的结果
-//   canUseWcVoiceByConfig    配置下发（KBFeature / 服务端）
-// 只观测不改写；强制放行只在 WeTypeSpoof.force 存在时生效。
-// 注意：光把 canUseWcVoice 改成 YES 并不足以免跳转（1.0.3 实测 43 次 force 后仍跳），
-// 说明跳转是另一条路发起的 ⇒ 所以要抓调用栈。
+// 1.3.3 精简后仍保留的观测点：canUseWcVoice 只在值变化时打（1/2 类已删）。
 %hook WBRootViewManager
 - (BOOL)canUseWcVoice {
     BOOL r = %orig;
-    WTLog(@"canUseWcVoice = %d", (int)r);
-    static int btDone = 0;
-    if (btDone < 2) { btDone++; WTBacktrace("canUseWcVoice", 10); }
-    if (!r && WTForceEnabled()) {
-        WTLog(@"canUseWcVoice force -> YES");
-        return YES;
+    // 1.3.3：这个方法在按住语音期间会被狂调（实测一轮 246 次），
+    // 只在值变化时打，否则日志全被它冲掉。
+    static int last = -1;
+    if ((int)r != last) {
+        last = (int)r;
+        WTLog(@"canUseWcVoice = %d", (int)r);
+        static int btDone = 0;
+        if (btDone < 1) { btDone++; WTBacktrace("canUseWcVoice", 10); }
     }
     return r;
 }
-- (BOOL)canUseWcVoiceByWormhole {
-    BOOL r = %orig;
-    WTLog(@"canUseWcVoiceByWormhole = %d", (int)r);
-    return r;
-}
 // 「跳去 App 录音」的唯一入口（find_sel_owner 确认在本类）。
-// 抓它的调用栈，就能看到到底是哪段代码决定走 native 模式而不是 WebView 模式。
 - (void)_launchVoiceInputRecorderWithResolvedContext:(id)ctx {
     WTLog(@"LAUNCH recorder ctx=%@", ctx);
     WTBacktrace("launch", 12);
@@ -224,9 +216,11 @@ static BOOL WTForceEnabled(void) {
 //       ... if (![policy shouldUsePluginRecording]) -> 走另一条（拉 App）
 //           else -> _launchVoiceInputRecorderWithResolvedContext:
 //
-// 也就是说：只要 effectiveRecordingStandbyMode 能稳定返回 2，
-// shouldUsePluginRecording 就是 1，后面才会走键盘内 WebView 录音。
-// 所以 force 模式直接把它钉在 2，并把四个值全部打日志。
+// 也就是说：effectiveRecordingStandbyMode 返回 2 时才会走键盘内 WebView 录音，
+// 返回 1 就是「快捷唤醒」（拉主 App）。
+// 1.3.3 起这里**只观测、不改写**：模式完全由用户在设置页选的值决定，
+// 这样「免跳转 / 快捷唤醒」随时可切。机型伪装保证 supported=1，
+// 所以选 2 时不会再被回落掉。
 %hook WBVoiceInputPolicy
 + (BOOL)isPluginRecordingSupported {
     BOOL r = %orig;
@@ -240,7 +234,9 @@ static BOOL WTForceEnabled(void) {
     // 只在「值变化」时打，否则日志会被冲掉看不到真正有用的东西。
     static long last = -1;
     if ((long)r != last) { last = (long)r; WTLog(@"POLICY.effectiveRecordingStandbyMode = %ld", (long)r); }
-    if (r != 2 && WTForceEnabled()) return 2;
+    // ⛔ 1.3.2 及以前这里会 force 成 2，导致用户在设置页选「快捷唤醒」也被顶成免跳转，
+    //    模式彻底切不动。1.3.3 起恢复原生：存储写几就是几，机型伪装已经让 supported=1，
+    //    选 2 自然返回 2，选 1 自然返回 1。
     return r;
 }
 + (BOOL)shouldUsePluginRecording {
@@ -260,27 +256,12 @@ static BOOL WTForceEnabled(void) {
 }
 %end
 
-// canUseWcVoiceByConfig 在 WBVoiceInputService 上（不在 WBRootViewManager），
-// 之前挂错类导致一条日志都没有。
+// 1.3.3 精简：canUseWcVoiceByConfig（getter，0 命中）已删，只留 setter ——
+// 它才是配置下发/同步真正发生的地方，1.3.2 实测两进程各命中一次。
 %hook WBVoiceInputService
-- (BOOL)canUseWcVoiceByConfig {
-    BOOL r = %orig;
-    WTLog(@"SVC.canUseWcVoiceByConfig = %d", (int)r);
-    return r;
-}
 - (void)setCanUseWcVoiceByConfig:(BOOL)v {
     WTLog(@"SVC.setCanUseWcVoiceByConfig = %d", (int)v);
     WTBacktrace("setConfig", 8);
-    %orig;
-}
-%end
-
-// 「快捷唤起」是把主 App 拉到前台，走的是 wormhole 消息。
-// 抓这个发送点 + 调用栈，就能定位到「决定跳转」的那段代码。
-%hook WBWormhole
-- (void)sendWcVoiceMessageWithAction:(NSInteger)action sessionId:(id)sessionId {
-    WTLog(@"WORMHOLE send action=%ld session=%@", (long)action, sessionId);
-    WTBacktrace("wormhole-send", 8);
     %orig;
 }
 %end
@@ -335,19 +316,9 @@ static BOOL WTForceEnabled(void) {
 }
 %end
 
-// 「跳去主 App」这个模式的对象。它一旦 transitionToLaunching，就是真的在拉 App 了。
-// 抓它的栈 = 抓到「谁决定跳」。
-%hook WBVoiceInputWeChatMode
-- (void)transitionToLaunching {
-    WTLog(@"JUMP transitionToLaunching");
-    WTBacktrace("jump", 12);
-    %orig;
-}
-- (void)transitionToLaunchSucceeded {
-    WTLog(@"JUMP transitionToLaunchSucceeded");
-    %orig;
-}
-%end
+// 1.3.3 精简：WBVoiceInputWeChatMode 整段删除 —— 1.3.1/1.3.2 两轮日志里
+// transitionToLaunching 命中 0 次，说明「跳转模式」对象根本没被用到（它走的是
+// resolved launch 内部的 openApplication），留着只是噪音。
 
 // ⭐ 抓「谁把主 App 拉到前台」。
 // 1.3.1 日志实证（pid=14723，05:48:19/20/22 三次）：
@@ -374,77 +345,48 @@ static BOOL WTIsWeTypeBundle(id obj) {
 static BOOL WTBlockOpenEnabled(void) {
     static int cached = -1;
     if (cached < 0) {
-        NSURL *gu = [[NSFileManager defaultManager]
-                     containerURLForSecurityApplicationGroupIdentifier:@"group.com.tencent.wetype"];
-        NSString *allow = gu ? [[gu path] stringByAppendingPathComponent:@"WeTypeSpoof.allowopen"] : nil;
-        BOOL allowed = (allow && [[NSFileManager defaultManager] fileExistsAtPath:allow]);
-        cached = allowed ? 0 : 1;
+        cached = WTAllowOpenFile() ? 0 : 1;
         WTLog(@"BLOCKOPEN enabled=%d", cached);
     }
     return cached == 1;
 }
 
+// 1.3.3：拦截必须跟着「当前模式」走，否则切回快捷唤醒也拉不起 App。
+// 只问一次 WBVoiceInputPolicy.shouldUsePluginRecording（纯计算，无副作用），
+// 它内部会调 effectiveRecordingStandbyMode，而后者已被我们恢复成原生值。
+static BOOL WTInPluginRecordingMode(void) {
+    Class cls = NSClassFromString(@"WBVoiceInputPolicy");
+    if (!cls) return NO;
+    SEL sel = NSSelectorFromString(@"shouldUsePluginRecording");
+    if (![cls respondsToSelector:sel]) return NO;
+    return ((BOOL (*)(id, SEL))objc_msgSend)((id)cls, sel);
+}
+
 %hook LSApplicationWorkspace
 - (BOOL)openApplicationWithBundleID:(id)bid {
-    if (WTIsWeTypeBundle(bid) && WTBlockOpenEnabled()) {
+    if (WTIsWeTypeBundle(bid) && WTBlockOpenEnabled() && WTInPluginRecordingMode()) {
         static int n = 0; n++;
-        if (n <= 20) { WTLog(@"OPENAPP BLOCKED LS #%d %@", n, bid); WTBacktrace("blocked", 6); }
+        if (n <= 5) { WTLog(@"OPENAPP BLOCKED LS #%d %@", n, bid); WTBacktrace("blocked", 6); }
         return YES;
     }
-    WTLog(@"OPENAPP LS %@", bid);
-    if (WTIsWeTypeBundle(bid)) WTBacktrace("openapp", 10);
+    if (WTIsWeTypeBundle(bid)) {
+        // 免跳转关闭时这里的调用是正常的（快捷唤醒要真的拉起主 App），
+        // 只在前几次打栈，避免刷屏。
+        static int m = 0; m++;
+        if (m <= 3) { WTLog(@"OPENAPP LS pass %@", bid); WTBacktrace("openapp", 10); }
+    } else {
+        WTLog(@"OPENAPP LS %@", bid);
+    }
     return %orig;
 }
 - (BOOL)openApplicationWithBundleID:(id)bid options:(id)opts error:(id *)err {
-    if (WTIsWeTypeBundle(bid) && WTBlockOpenEnabled()) {
+    if (WTIsWeTypeBundle(bid) && WTBlockOpenEnabled() && WTInPluginRecordingMode()) {
         static int n = 0; n++;
-        if (n <= 20) { WTLog(@"OPENAPP BLOCKED LS+opt #%d %@", n, bid); WTBacktrace("blocked2", 6); }
+        if (n <= 5) { WTLog(@"OPENAPP BLOCKED LS+opt #%d %@", n, bid); WTBacktrace("blocked2", 6); }
         return YES;
     }
-    WTLog(@"OPENAPP LS+opt %@", bid);
+    if (WTIsWeTypeBundle(bid)) WTLog(@"OPENAPP LS+opt pass %@", bid);
     return %orig;
-}
-%end
-
-%hook FBSSystemService
-- (void)openApplication:(id)bid options:(id)opts withResult:(id)block {
-    if (WTIsWeTypeBundle(bid) && WTBlockOpenEnabled()) {
-        WTLog(@"OPENAPP BLOCKED FBS %@", bid);
-        WTBacktrace("blocked3", 6);
-        return;
-    }
-    WTLog(@"OPENAPP FBS %@", bid);
-    WTBacktrace("openapp3", 10);
-    %orig;
-}
-- (void)openURL:(id)url withOptions:(id)opts withResult:(id)block {
-    if (WTIsWeTypeBundle(url) && WTBlockOpenEnabled()) {
-        WTLog(@"OPENAPP BLOCKED FBS-URL %@", url);
-        return;
-    }
-    WTLog(@"OPENAPP FBS-URL %@", url);
-    WTBacktrace("openapp4", 10);
-    %orig;
-}
-%end
-
-%hook UIApplication
-- (BOOL)openURL:(id)url {
-    if (WTIsWeTypeBundle(url) && WTBlockOpenEnabled()) {
-        WTLog(@"OPENAPP BLOCKED UI %@", url);
-        return YES;
-    }
-    WTLog(@"OPENAPP UI %@", url);
-    return %orig;
-}
-- (void)openURL:(id)url options:(id)opts completionHandler:(id)handler {
-    if (WTIsWeTypeBundle(url) && WTBlockOpenEnabled()) {
-        WTLog(@"OPENAPP BLOCKED UI+opt %@", url);
-        return;
-    }
-    WTLog(@"OPENAPP UI+opt %@", url);
-    WTBacktrace("openapp5", 8);
-    %orig;
 }
 %end
 
@@ -464,6 +406,6 @@ static BOOL WTBlockOpenEnabled(void) {
         size_t n1 = sizeof(fake), n2 = sizeof(real);
         sysctlbyname("hw.machine", fake, &n1, NULL, 0);
         if (wt_orig_sysctlbyname) wt_orig_sysctlbyname("hw.machine", real, &n2, NULL, 0);
-        WTLog(@"ctor ready, hw.machine fake=%s real=%s force=%d", fake, real, (int)WTForceEnabled());
+        WTLog(@"ctor ready, hw.machine fake=%s real=%s allowopen=%d", fake, real, (int)WTAllowOpenFile());
     }
 }
