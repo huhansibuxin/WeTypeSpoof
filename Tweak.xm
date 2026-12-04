@@ -331,14 +331,25 @@ static BOOL WTAllowOpenFile(void) {
 //   - 默认拦（= 完全不调原函数，返回 YES 假装成功）
 //   - 在 AppGroup 放一个 WeTypeSpoof.allowopen 文件即可恢复原行为，方便 A/B 对照
 //   - 拦的时候打一次栈，确认是哪条支路在拉
-static BOOL WTIsWeTypeBundle(id obj) {
-    if (!obj) return NO;
+static NSString *WTBundleRefString(id obj) {
+    if (!obj) return nil;
     NSString *s = nil;
     if ([obj isKindOfClass:[NSString class]]) s = (NSString *)obj;
     else if ([obj isKindOfClass:[NSURL class]]) s = [(NSURL *)obj absoluteString];
     else s = [obj description];
-    if (![s isKindOfClass:[NSString class]]) return NO;
-    return [s rangeOfString:@"com.tencent.wetype"].location != NSNotFound;
+    return [s isKindOfClass:[NSString class]] ? s : nil;
+}
+
+static BOOL WTIsWeTypeBundle(id obj) {
+    NSString *s = WTBundleRefString(obj);
+    return s && [s rangeOfString:@"com.tencent.wetype"].location != NSNotFound;
+}
+
+// 宿主微信。注意 com.tencent.xin 也是企业微信 com.tencent.qy.xin 前缀的一部分，
+// 但这里只用于「拦 wxkb 自己发起的拉起」，扩展进程不涉及企业微信，无需再细分。
+static BOOL WTIsWeChatBundle(id obj) {
+    NSString *s = WTBundleRefString(obj);
+    return s && [s rangeOfString:@"com.tencent.xin"].location != NSNotFound;
 }
 
 // 默认拦；allowopen 文件存在则放行（对照实验用）
@@ -364,7 +375,16 @@ static BOOL WTInPluginRecordingMode(void) {
 
 %hook LSApplicationWorkspace
 - (BOOL)openApplicationWithBundleID:(id)bid {
-    if (WTIsWeTypeBundle(bid) && WTBlockOpenEnabled() && WTInPluginRecordingMode()) {
+    BOOL pluginMode = WTInPluginRecordingMode();
+    // ⭐ 1.3.4：免跳转模式下每句话录音结束后 3~4 秒，wxkb 会自己 open 一次宿主微信
+    // （把识别结果交回去）。人在微信里感知不到，一旦切到别的 App 就会被硬拽回前台。
+    // 实测上屏走的是 textDocumentProxy，不依赖微信在前台 ⇒ 这里一并拦掉。
+    if (WTIsWeChatBundle(bid) && WTBlockOpenEnabled() && pluginMode) {
+        static int c = 0; c++;
+        if (c <= 5) { WTLog(@"OPENAPP BLOCKED WeChat #%d %@", c, bid); WTBacktrace("blocked-wx", 6); }
+        return YES;
+    }
+    if (WTIsWeTypeBundle(bid) && WTBlockOpenEnabled() && pluginMode) {
         static int n = 0; n++;
         if (n <= 5) { WTLog(@"OPENAPP BLOCKED LS #%d %@", n, bid); WTBacktrace("blocked", 6); }
         return YES;
@@ -380,7 +400,13 @@ static BOOL WTInPluginRecordingMode(void) {
     return %orig;
 }
 - (BOOL)openApplicationWithBundleID:(id)bid options:(id)opts error:(id *)err {
-    if (WTIsWeTypeBundle(bid) && WTBlockOpenEnabled() && WTInPluginRecordingMode()) {
+    BOOL pluginMode = WTInPluginRecordingMode();
+    if (WTIsWeChatBundle(bid) && WTBlockOpenEnabled() && pluginMode) {
+        static int c = 0; c++;
+        if (c <= 5) { WTLog(@"OPENAPP BLOCKED WeChat+opt #%d %@", c, bid); }
+        return YES;
+    }
+    if (WTIsWeTypeBundle(bid) && WTBlockOpenEnabled() && pluginMode) {
         static int n = 0; n++;
         if (n <= 5) { WTLog(@"OPENAPP BLOCKED LS+opt #%d %@", n, bid); WTBacktrace("blocked2", 6); }
         return YES;
