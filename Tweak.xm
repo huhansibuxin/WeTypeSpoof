@@ -289,19 +289,24 @@ static BOOL WTForceEnabled(void) {
 //   deliverPCM:volume:arrivalTime:                 收到 JS 回传的 PCM 帧 ← 只有它才算「录音成功」
 //   failWithMessage: / failWithError:...           失败原因
 %hook WBPluginWebViewRecorder
-- (void)logStep:(id)step details:(id)details error:(id)err {
-    WTLog(@"REC.step %@ | %@ | err=%@", step, details, err);
+- (void)logStep:(id)step details:(void *)details error:(void *)err {
+    // ⚠️ details/error 用裸指针而不是 id：这两个参数的真实类型没把握，
+    // 一旦声明成 id，ARC 就会 objc_retain 它，遇到非对象参数直接 SIGSEGV。
+    // 这里只打指针值，不参与任何 ARC 语义。
+    WTLog(@"REC.step %@ | %p | %p", step, details, err);
     %orig;
 }
-- (void)startWithSessionId:(id)sid inputBeganTimeUs:(id)a startConfirmedTimeUs:(id)b {
-    WTLog(@"REC.start session=%@ began=%@ confirmed=%@", sid, a, b);
+- (void)startWithSessionId:(id)sid inputBeganTimeUs:(unsigned long long)a startConfirmedTimeUs:(unsigned long long)b {
+    // ⚠️ 后两个是 uint64 时间戳（微秒），不是对象！
+    // 1.2.0 声明成 id 导致 objc_retain(0x0c250cee43) 崩溃，键盘扩展一按语音就死。
+    WTLog(@"REC.start session=%@ began=%llu confirmed=%llu", sid, a, b);
     %orig;
 }
 - (void)startWebCaptureInView:(id)view {
     WTLog(@"REC.startWebCapture view=%@", view);
     %orig;
 }
-- (void)deliverPCM:(id)pcm volume:(float)vol arrivalTime:(id)t {
+- (void)deliverPCM:(id)pcm volume:(float)vol arrivalTime:(unsigned long long)t {
     // PCM 帧高频到达（每秒数十帧），只记首帧和每 100 帧一次，避免日志爆炸。
     static int n = 0;
     n++;
@@ -310,13 +315,13 @@ static BOOL WTForceEnabled(void) {
     }
     %orig;
 }
-- (void)failWithMessage:(id)msg {
-    WTLog(@"REC.FAIL msg=%@", msg);
+- (void)failWithMessage:(void *)msg {
+    WTLog(@"REC.FAIL msg=%p", msg);
     WTBacktrace("rec-fail", 8);
     %orig;
 }
-- (void)failWithError:(id)err microphoneDurationMs:(id)ms audioContextUse:(id)use {
-    WTLog(@"REC.FAIL err=%@ durMs=%@ ctxUse=%@", err, ms, use);
+- (void)failWithError:(void *)err microphoneDurationMs:(unsigned long long)ms audioContextUse:(int)use {
+    WTLog(@"REC.FAIL err=%p durMs=%llu ctxUse=%d", err, ms, use);
     WTBacktrace("rec-fail2", 8);
     %orig;
 }
