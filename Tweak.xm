@@ -195,6 +195,10 @@ static BOOL WTForceEnabled(void) {
     WTBacktrace("launch", 12);
     %orig;
 }
+- (void)launchVoiceInputRecorderWithContext:(id)ctx {
+    WTLog(@"DISPATCH launchVoiceInputRecorder ctx=%@", ctx);
+    %orig;
+}
 %end
 
 // ⭐ 真正的决策层 WBVoiceInputPolicy（全是**类方法**，在元类方法表里）。
@@ -289,11 +293,15 @@ static BOOL WTForceEnabled(void) {
 //   deliverPCM:volume:arrivalTime:                 收到 JS 回传的 PCM 帧 ← 只有它才算「录音成功」
 //   failWithMessage: / failWithError:...           失败原因
 %hook WBPluginWebViewRecorder
-- (void)logStep:(id)step details:(void *)details error:(void *)err {
-    // ⚠️ details/error 用裸指针而不是 id：这两个参数的真实类型没把握，
-    // 一旦声明成 id，ARC 就会 objc_retain 它，遇到非对象参数直接 SIGSEGV。
-    // 这里只打指针值，不参与任何 ARC 语义。
-    WTLog(@"REC.step %@ | %p | %p", step, details, err);
+- (void)logStep:(id)step details:(id)details error:(id)err {
+    // details 实测是堆对象（0x280xxxxxx / 0x107xxxxxx），可以安全按 %@ 打。
+    // 但仍加一层指针范围保护：万一某个调用点传的是标量，objc_retain 会直接崩。
+    uintptr_t dp = (uintptr_t)details;
+    uintptr_t ep = (uintptr_t)err;
+    BOOL dok = (dp > 0x100000000ULL && dp < 0x800000000000ULL);
+    BOOL eok = (ep > 0x100000000ULL && ep < 0x800000000000ULL);
+    WTLog(@"REC.step %@ | %@ | err=%@", step,
+          dok ? (id)details : nil, eok ? (id)err : nil);
     %orig;
 }
 - (void)startWithSessionId:(id)sid inputBeganTimeUs:(unsigned long long)a startConfirmedTimeUs:(unsigned long long)b {
@@ -337,6 +345,49 @@ static BOOL WTForceEnabled(void) {
 }
 - (void)transitionToLaunchSucceeded {
     WTLog(@"JUMP transitionToLaunchSucceeded");
+    %orig;
+}
+%end
+
+// ⭐ 抓「谁把主 App 拉到前台」。
+// 日志已经证明键盘内 WebView 录音是成功的（audioTrackReady + PCM 帧），
+// 但每次按语音主 App 都会以新 pid 启动（05:40:58 pid=14636、05:41:02 pid=14641）
+// ⇒ 说明除了录音，还有一条「拉起宿主 App」的路径在跑，界面因此被切走。
+// 下面四个是 appex 里拉起宿主 App 的全部常见入口，命中哪个就掐哪个。
+%hook LSApplicationWorkspace
+- (BOOL)openApplicationWithBundleID:(id)bid {
+    WTLog(@"OPENAPP LS %@", bid);
+    WTBacktrace("openapp", 10);
+    %orig;
+}
+- (BOOL)openApplicationWithBundleID:(id)bid options:(id)opts error:(id *)err {
+    WTLog(@"OPENAPP LS+opt %@", bid);
+    WTBacktrace("openapp2", 10);
+    %orig;
+}
+%end
+
+%hook FBSSystemService
+- (void)openApplication:(id)bid options:(id)opts withResult:(id)block {
+    WTLog(@"OPENAPP FBS %@", bid);
+    WTBacktrace("openapp3", 10);
+    %orig;
+}
+- (void)openURL:(id)url withOptions:(id)opts withResult:(id)block {
+    WTLog(@"OPENAPP FBS-URL %@", url);
+    WTBacktrace("openapp4", 10);
+    %orig;
+}
+%end
+
+%hook UIApplication
+- (BOOL)openURL:(id)url {
+    WTLog(@"OPENAPP UI %@", url);
+    %orig;
+}
+- (void)openURL:(id)url options:(id)opts completionHandler:(id)handler {
+    WTLog(@"OPENAPP UI+opt %@", url);
+    WTBacktrace("openapp5", 8);
     %orig;
 }
 %end
