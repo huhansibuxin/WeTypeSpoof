@@ -23,9 +23,16 @@
 #import <string.h>
 #import <stdarg.h>
 #import <unistd.h>
+#import <execinfo.h>
 #import <substrate.h>
 
 #define WTS_FAKE_MACHINE "iPhone16,2"
+
+// 版本号由 Makefile 从 control 读取后注入（-DWTS_VERSION），保证「装的是哪一版」
+// 在日志首行就能看到，不用再靠猜。
+#ifndef WTS_VERSION
+#define WTS_VERSION "dev"
+#endif
 
 static int (*wt_orig_sysctlbyname)(const char *, void *, size_t *, void *, size_t);
 static int (*wt_orig_uname)(struct utsname *);
@@ -127,7 +134,23 @@ static void WTLog(NSString *fmt, ...) {
     WTLogWrite(p2, line);
 }
 
-// 强制放行开关：AppGroup 下存在 WeTypeSpoof.force 文件时，canUseWcVoice 一律返回 YES。
+// 调用栈：用来回答「到底是谁在问 canUseWcVoice / 谁在发起跳转」。
+// 只打前若干帧，符号名可能拿不到（release 二进制没符号表），但有模块+偏移就够定位。
+static void WTBacktrace(const char *tag, int maxFrames) {
+    void *cs[32];
+    int n = backtrace(cs, 32);
+    char **ss = backtrace_symbols(cs, n);
+    if (ss) {
+        for (int i = 1; i < n && i <= maxFrames; i++) {
+            WTLog(@"  %s #%d %s", tag, i, ss[i] ? ss[i] : "?");
+        }
+        free(ss);
+    } else {
+        WTLog(@"  %s backtrace unavailable (%d frames)", tag, n);
+    }
+}
+
+
 // 用文件而不是 plist 键，是因为 tweak 跑在 App 沙盒里读不到 /var/mobile/Library/Preferences；
 // 而 AppGroup 是它本来就有权限的地方。用 Filza 建/删这个文件即可开/关，不用重编。
 static BOOL WTForceEnabled(void) {
@@ -146,10 +169,14 @@ static BOOL WTForceEnabled(void) {
 //   canUseWcVoiceByWormhole  向微信主 App 要 WBAllWeChatAbility 能力表的结果
 //   canUseWcVoiceByConfig    配置下发（KBFeature / 服务端）
 // 只观测不改写；强制放行只在 WeTypeSpoof.force 存在时生效。
+// 注意：光把 canUseWcVoice 改成 YES 并不足以免跳转（1.0.3 实测 43 次 force 后仍跳），
+// 说明跳转是另一条路发起的 ⇒ 所以要抓调用栈。
 %hook WBRootViewManager
 - (BOOL)canUseWcVoice {
     BOOL r = %orig;
     WTLog(@"canUseWcVoice = %d", (int)r);
+    static int btDone = 0;
+    if (btDone < 2) { btDone++; WTBacktrace("canUseWcVoice", 10); }
     if (!r && WTForceEnabled()) {
         WTLog(@"canUseWcVoice force -> YES");
         return YES;
@@ -161,10 +188,37 @@ static BOOL WTForceEnabled(void) {
     WTLog(@"canUseWcVoiceByWormhole = %d", (int)r);
     return r;
 }
+// 「跳去 App 录音」的唯一入口（find_sel_owner 确认在本类）。
+// 抓它的调用栈，就能看到到底是哪段代码决定走 native 模式而不是 WebView 模式。
+- (void)_launchVoiceInputRecorderWithResolvedContext:(id)ctx {
+    WTLog(@"LAUNCH recorder ctx=%@", ctx);
+    WTBacktrace("launch", 12);
+    %orig;
+}
+%end
+
+// canUseWcVoiceByConfig 在 WBVoiceInputService 上（不在 WBRootViewManager），
+// 之前挂错类导致一条日志都没有。
+%hook WBVoiceInputService
 - (BOOL)canUseWcVoiceByConfig {
     BOOL r = %orig;
-    WTLog(@"canUseWcVoiceByConfig = %d", (int)r);
+    WTLog(@"SVC.canUseWcVoiceByConfig = %d", (int)r);
     return r;
+}
+- (void)setCanUseWcVoiceByConfig:(BOOL)v {
+    WTLog(@"SVC.setCanUseWcVoiceByConfig = %d", (int)v);
+    WTBacktrace("setConfig", 8);
+    %orig;
+}
+%end
+
+// 「快捷唤起」是把主 App 拉到前台，走的是 wormhole 消息。
+// 抓这个发送点 + 调用栈，就能定位到「决定跳转」的那段代码。
+%hook WBWormhole
+- (void)sendWcVoiceMessageWithAction:(NSInteger)action sessionId:(id)sessionId {
+    WTLog(@"WORMHOLE send action=%ld session=%@", (long)action, sessionId);
+    WTBacktrace("wormhole-send", 8);
+    %orig;
 }
 %end
 
@@ -175,12 +229,15 @@ static BOOL WTForceEnabled(void) {
         MSHookFunction((void *)sysctl,      (void *)wt_sysctl,      (void **)&wt_orig_sysctl);
         %init;
 
+        // 日志首行固定打版本：设备上跑的是哪一版，一眼可辨。
+        WTLog(@"=== WeTypeSpoof v%s bof pid=%d ===", WTS_VERSION, getpid());
+
         // 同时打「对外值」与「真实值」：对外值是走我们自己 hook 的结果，
         // 真实值走原函数，两者对比就能证明伪装在这条进程里到底生没生效。
         char fake[64] = {0}, real[64] = {0};
         size_t n1 = sizeof(fake), n2 = sizeof(real);
         sysctlbyname("hw.machine", fake, &n1, NULL, 0);
         if (wt_orig_sysctlbyname) wt_orig_sysctlbyname("hw.machine", real, &n2, NULL, 0);
-        WTLog(@"ctor ready, hw.machine fake=%s real=%s", fake, real);
+        WTLog(@"ctor ready, hw.machine fake=%s real=%s force=%d", fake, real, (int)WTForceEnabled());
     }
 }
